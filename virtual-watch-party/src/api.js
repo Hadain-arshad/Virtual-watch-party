@@ -23,6 +23,30 @@ export function getDashboardData(token) {
     return request("/dashboard", { headers: { Authorization: `Bearer ${token}` } });
 }
 
+export function getActivityLogs(token) {
+    return request("/logs", { headers: { Authorization: `Bearer ${token}` } });
+}
+
+export function saveWatchReaction(eventId, reaction, playbackTimeSeconds, token) {
+    return request(`/events/${encodeURIComponent(eventId)}/reactions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ reaction, playback_time_seconds: playbackTimeSeconds }),
+    });
+}
+
+export function saveEventDuration(eventId, durationSeconds, token) {
+    return request(`/events/${encodeURIComponent(eventId)}/duration`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ duration_seconds: durationSeconds }),
+    });
+}
+
+export function getProfileSummary(token) {
+    return request("/profile", { headers: { Authorization: `Bearer ${token}` } });
+}
+
 export function createWatchEvent(formData, token) {
     return request("/events", {
         method: "POST",

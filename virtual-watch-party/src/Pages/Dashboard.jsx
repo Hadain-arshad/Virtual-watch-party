@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { getDashboardData } from "../api";
 
-function Dashboard({ user, onSignOut, onNotifications, onSettings, onCreateEvent, onOpenEvent, onFriends }) {
+function Dashboard({ user, onSignOut, onNotifications, onSettings, onCreateEvent, onOpenEvent, onFriends, onLogs, onProfile }) {
     const [data, setData] = useState({ myEvents: [], joinedEvents: [] });
     const [loading, setLoading] = useState(true);
     const [expandedSection, setExpandedSection] = useState(null);
@@ -76,7 +76,7 @@ function Dashboard({ user, onSignOut, onNotifications, onSettings, onCreateEvent
                 </div>
 
                 <header className="dashboard-header">
-                    <div className="user-badge" aria-label="User avatar">{initials}</div>
+                    <button className="user-badge" type="button" aria-label="Open profile" onClick={onProfile}>{initials}</button>
 
                     <div className="app-brand" aria-label="Virtual Watch Party logo">
                         <span className="brand-icon" aria-hidden="true" />
@@ -136,7 +136,7 @@ function Dashboard({ user, onSignOut, onNotifications, onSettings, onCreateEvent
                         <span className="nav-icon">⌂</span>
                         <span>Events</span>
                     </button>
-                    <button className="nav-item" type="button" aria-label="Activity log">
+                    <button className="nav-item" type="button" aria-label="Activity log" onClick={onLogs}>
                         <span className="nav-icon">▣</span>
                         <span>Log</span>
                     </button>

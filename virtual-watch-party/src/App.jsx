@@ -9,6 +9,8 @@ import Settings from "./Pages/Settings";
 import Friends from "./Pages/Friends";
 import FriendDetails from "./Pages/FriendDetails";
 import MoviePlayer from "./Pages/MoviePlayer";
+import Logs from "./Pages/Logs";
+import Profile from "./Pages/Profile";
 import { createWatchEvent, joinWatchEvent } from "./api";
 import "./App.css";
 
@@ -17,6 +19,8 @@ function App() {
     const [user, setUser] = useState(null);
     const [selectedEvent, setSelectedEvent] = useState(null);
     const [selectedFriend, setSelectedFriend] = useState(null);
+    const [replayTime, setReplayTime] = useState(0);
+    const [replayingReaction, setReplayingReaction] = useState(false);
 
     function handleAuthenticated(result) {
         localStorage.setItem("watch-party-token", result.token);
@@ -32,7 +36,16 @@ function App() {
 
     function openEventDetails(event) {
         setSelectedEvent(event);
+        setReplayTime(0);
+        setReplayingReaction(false);
         setScreen("event-details");
+    }
+
+    function replayReaction(movie, reaction) {
+        setSelectedEvent({ id: movie.id, title: movie.title, videoUrl: movie.video_url });
+        setReplayTime(reaction.playback_time_seconds || 0);
+        setReplayingReaction(true);
+        setScreen("movie-player");
     }
 
     function openFriendDetails(friend) {
@@ -52,7 +65,15 @@ function App() {
     }
 
     if (screen === "dashboard" && user) {
-        return <Dashboard user={user} onSignOut={signOut} onNotifications={() => setScreen("notifications")} onSettings={() => setScreen("settings")} onCreateEvent={() => setScreen("create-event")} onOpenEvent={openEventDetails} onFriends={() => setScreen("friends")} />;
+        return <Dashboard user={user} onSignOut={signOut} onNotifications={() => setScreen("notifications")} onSettings={() => setScreen("settings")} onCreateEvent={() => setScreen("create-event")} onOpenEvent={openEventDetails} onFriends={() => setScreen("friends")} onLogs={() => setScreen("logs")} onProfile={() => setScreen("profile")} />;
+    }
+
+    if (screen === "logs" && user) {
+        return <Logs onBack={() => setScreen("dashboard")} onEvents={() => setScreen("dashboard")} onFriends={() => setScreen("friends")} onReplayReaction={replayReaction} />;
+    }
+
+    if (screen === "profile" && user) {
+        return <Profile user={user} onEvents={() => setScreen("dashboard")} onFriends={() => setScreen("friends")} onSettings={() => setScreen("settings")} onLogs={() => setScreen("logs")} />;
     }
 
     if (screen === "notifications" && user) {
@@ -80,7 +101,7 @@ function App() {
     }
 
     if (screen === "movie-player" && user) {
-        return <MoviePlayer event={selectedEvent} onBack={() => setScreen("dashboard")} />;
+        return <MoviePlayer event={selectedEvent} initialTime={replayTime} synchronize={!replayingReaction} onBack={() => setScreen(replayingReaction ? "logs" : "dashboard")} />;
     }
 
     if (screen === "signup") {

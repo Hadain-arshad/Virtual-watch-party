@@ -1,15 +1,17 @@
 import hashlib
 import hmac
+import math
 import os
 import secrets
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jwt
 import pyodbc
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +40,42 @@ app.add_middleware(
 )
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 security = HTTPBearer(auto_error=False)
+
+
+class WatchPartyConnections:
+    def __init__(self):
+        self.rooms = {}
+        self.playback_states = {}
+
+    async def connect(self, event_id: str, websocket: WebSocket):
+        await websocket.accept()
+        self.rooms.setdefault(event_id, set()).add(websocket)
+        playback_state = self.playback_states.get(event_id)
+        if playback_state:
+            state = playback_state.copy()
+            if state["is_playing"]:
+                state["current_time"] += time.time() - state["updated_at"]
+            state["updated_at"] = time.time()
+            await websocket.send_json(state)
+
+    def disconnect(self, event_id: str, websocket: WebSocket):
+        room = self.rooms.get(event_id)
+        if room:
+            room.discard(websocket)
+            if not room:
+                self.rooms.pop(event_id, None)
+
+    async def broadcast(self, event_id: str, message: dict):
+        message["updated_at"] = time.time()
+        self.playback_states[event_id] = message
+        for websocket in tuple(self.rooms.get(event_id, ())):
+            try:
+                await websocket.send_json(message)
+            except Exception:
+                self.disconnect(event_id, websocket)
+
+
+watch_party_connections = WatchPartyConnections()
 
 
 def master_connection():
@@ -90,9 +128,16 @@ def initialise_database():
                 capacity INT NOT NULL DEFAULT 6,
                 poster_path NVARCHAR(500) NULL,
                 movie_path NVARCHAR(500) NOT NULL,
+                duration_seconds FLOAT NULL,
                 created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
                 CONSTRAINT FK_events_users FOREIGN KEY (host_user_id) REFERENCES dbo.users(id)
             )
+            """
+        )
+        connection.cursor().execute(
+            """
+            IF COL_LENGTH('dbo.events', 'duration_seconds') IS NULL
+            ALTER TABLE dbo.events ADD duration_seconds FLOAT NULL
             """
         )
         connection.cursor().execute(
@@ -106,6 +151,29 @@ def initialise_database():
                 CONSTRAINT FK_event_participants_events FOREIGN KEY (event_id) REFERENCES dbo.events(id),
                 CONSTRAINT FK_event_participants_users FOREIGN KEY (user_id) REFERENCES dbo.users(id)
             )
+            """
+        )
+        connection.cursor().execute(
+            """
+            IF OBJECT_ID('dbo.watch_party_reactions', 'U') IS NULL
+            CREATE TABLE dbo.watch_party_reactions (
+                id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+                event_id UNIQUEIDENTIFIER NOT NULL,
+                user_id UNIQUEIDENTIFIER NOT NULL,
+                reaction NVARCHAR(30) NOT NULL,
+                playback_time_seconds FLOAT NOT NULL DEFAULT 0,
+                created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+                CONSTRAINT FK_watch_party_reactions_events FOREIGN KEY (event_id) REFERENCES dbo.events(id),
+                CONSTRAINT FK_watch_party_reactions_users FOREIGN KEY (user_id) REFERENCES dbo.users(id)
+            )
+            """
+        )
+        connection.cursor().execute(
+            """
+            IF COL_LENGTH('dbo.watch_party_reactions', 'playback_time_seconds') IS NULL
+            ALTER TABLE dbo.watch_party_reactions
+            ADD playback_time_seconds FLOAT NOT NULL
+                CONSTRAINT DF_watch_party_reactions_playback_time DEFAULT 0
             """
         )
         connection.cursor().execute(
@@ -222,6 +290,15 @@ class LoginRequest(BaseModel):
 
 class FriendRequestPayload(BaseModel):
     recipient_id: uuid.UUID
+
+
+class ReactionRequestPayload(BaseModel):
+    reaction: str
+    playback_time_seconds: float
+
+
+class EventDurationPayload(BaseModel):
+    duration_seconds: float
 
 
 @app.on_event("startup")
@@ -368,6 +445,186 @@ def dashboard(request: Request, user=Depends(get_current_user)):
     }
 
 
+@app.get("/logs")
+def activity_logs(request: Request, user=Depends(get_current_user)):
+    with database_connection() as connection:
+        cursor = connection.cursor()
+        movies = cursor.execute(
+            """
+            SELECT e.id, e.title, e.scheduled_at, e.poster_path, e.movie_path,
+                   e.description, e.duration_seconds, e.host_user_id, u.full_name
+            FROM dbo.events e
+            JOIN dbo.users u ON u.id = e.host_user_id
+            WHERE e.host_user_id = ? OR EXISTS (
+                SELECT 1 FROM dbo.event_participants p
+                WHERE p.event_id = e.id AND p.user_id = ?
+            )
+            ORDER BY e.created_at DESC
+            """,
+            user["id"], user["id"],
+        ).fetchall()
+
+        result = []
+        for movie in movies:
+            reactions = cursor.execute(
+                """
+                SELECT u.full_name, r.reaction, r.created_at, r.playback_time_seconds
+                FROM dbo.watch_party_reactions r
+                JOIN dbo.users u ON u.id = r.user_id
+                WHERE r.event_id = ?
+                ORDER BY r.created_at DESC
+                """,
+                str(movie[0]),
+            ).fetchall()
+            result.append({
+                "id": str(movie[0]),
+                "title": movie[1],
+                "watched_at": movie[2].replace(tzinfo=timezone.utc).isoformat() if movie[2] else None,
+                "poster_path": movie[3],
+                "video_url": str(request.url_for("uploads", path=movie[4])),
+                "description": movie[5] or "",
+                "duration_minutes": round(movie[6] / 60) if movie[6] else 0,
+                "host": movie[8],
+                "membership": "Hosted" if str(movie[7]) == user["id"] else "Joined",
+                "status": "Ended" if movie[2] and movie[2].replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc) else "Upcoming",
+                "clips": 0,
+                "reactions": [
+                    {
+                        "user_name": reaction[0],
+                        "type": reaction[1],
+                        "created_at": reaction[2].replace(tzinfo=timezone.utc).isoformat(),
+                        "playback_time_seconds": reaction[3],
+                    }
+                    for reaction in reactions
+                ],
+            })
+
+    if result:
+        return {"movies": result, "sample_data": False}
+
+    sample_time = datetime.now(timezone.utc)
+    return {
+        "sample_data": True,
+        "movies": [
+            {
+                "id": "sample-dark-knight",
+                "title": "The Dark Knight",
+                "watched_at": (sample_time - timedelta(days=1)).isoformat(),
+                "poster_path": None,
+                "description": "A tense night in Gotham City.",
+                "duration_minutes": 152,
+                "host": "Fazil",
+                "membership": "Hosted",
+                "status": "Ended",
+                "clips": 0,
+                "reactions": [
+                    {"user_name": "Sarah Khan", "type": "Cheering", "created_at": None, "playback_time_seconds": 86},
+                    {"user_name": "Ahmed Raza", "type": "Surprise", "created_at": None, "playback_time_seconds": 142},
+                    {"user_name": "Mina Malik", "type": "Laughing", "created_at": None, "playback_time_seconds": 218},
+                    {"user_name": "Usman Ali", "type": "Cheering", "created_at": None, "playback_time_seconds": 304},
+                ],
+            },
+            {
+                "id": "sample-inception",
+                "title": "Inception",
+                "watched_at": (sample_time - timedelta(days=2)).isoformat(),
+                "poster_path": None,
+                "description": "A mind-bending movie night.",
+                "duration_minutes": 148,
+                "host": "Fazil",
+                "membership": "Hosted",
+                "status": "Ended",
+                "clips": 0,
+                "reactions": [
+                    {"user_name": "Sarah Khan", "type": "Laughing", "created_at": None, "playback_time_seconds": 132},
+                    {"user_name": "Ahmed Raza", "type": "Cheering", "created_at": None, "playback_time_seconds": 247},
+                    {"user_name": "Mina Malik", "type": "Surprise", "created_at": None, "playback_time_seconds": 391},
+                    {"user_name": "Usman Ali", "type": "Cheering", "created_at": None, "playback_time_seconds": 508},
+                    {"user_name": "Hira Noor", "type": "Laughing", "created_at": None, "playback_time_seconds": 624},
+                ],
+            },
+            {
+                "id": "sample-interstellar",
+                "title": "Interstellar",
+                "watched_at": (sample_time - timedelta(days=3)).isoformat(),
+                "poster_path": None,
+                "description": "A journey beyond the stars.",
+                "duration_minutes": 169,
+                "host": "Awais",
+                "membership": "Joined",
+                "status": "Ended",
+                "clips": 0,
+                "reactions": [
+                    {"user_name": "Ahmed Raza", "type": "Surprise", "created_at": None, "playback_time_seconds": 276},
+                    {"user_name": "Mina Malik", "type": "Crying", "created_at": None, "playback_time_seconds": 822},
+                ],
+            },
+        ],
+    }
+
+
+@app.post("/events/{event_id}/duration")
+def save_event_duration(
+    event_id: uuid.UUID,
+    payload: EventDurationPayload,
+    user=Depends(get_current_user),
+):
+    if payload.duration_seconds <= 0 or payload.duration_seconds > 86400:
+        raise HTTPException(status_code=400, detail="Invalid movie duration")
+
+    with database_connection() as connection:
+        cursor = connection.cursor()
+        event = cursor.execute(
+            """
+            SELECT 1 FROM dbo.events e
+            WHERE e.id = ? AND (e.host_user_id = ? OR EXISTS (
+                SELECT 1 FROM dbo.event_participants p
+                WHERE p.event_id = e.id AND p.user_id = ?
+            ))
+            """,
+            str(event_id), user["id"], user["id"],
+        ).fetchone()
+        if not event:
+            raise HTTPException(status_code=404, detail="Watch event was not found")
+
+        cursor.execute(
+            "UPDATE dbo.events SET duration_seconds = ? WHERE id = ?",
+            payload.duration_seconds, str(event_id),
+        )
+        connection.commit()
+
+    return {"saved": True, "duration_seconds": payload.duration_seconds}
+
+
+@app.get("/profile")
+def profile_summary(user=Depends(get_current_user)):
+    with database_connection() as connection:
+        cursor = connection.cursor()
+        event_count = cursor.execute(
+            """
+            SELECT COUNT(*) FROM dbo.events e
+            WHERE e.host_user_id = ? OR EXISTS (
+                SELECT 1 FROM dbo.event_participants p
+                WHERE p.event_id = e.id AND p.user_id = ?
+            )
+            """,
+            user["id"], user["id"],
+        ).fetchone()[0]
+        friend_count = cursor.execute(
+            """
+            SELECT COUNT(*) FROM dbo.friend_requests
+            WHERE status = 'accepted' AND (sender_id = ? OR recipient_id = ?)
+            """,
+            user["id"], user["id"],
+        ).fetchone()[0]
+        reaction_count = cursor.execute(
+            "SELECT COUNT(*) FROM dbo.watch_party_reactions WHERE user_id = ?",
+            user["id"],
+        ).fetchone()[0]
+
+    return {"events": event_count, "friends": friend_count, "reactions": reaction_count}
+
+
 @app.post("/events/{event_id}/join")
 def join_event(event_id: uuid.UUID, user=Depends(get_current_user)):
     with database_connection() as connection:
@@ -402,6 +659,78 @@ def join_event(event_id: uuid.UUID, user=Depends(get_current_user)):
         connection.commit()
 
     return {"joined": True, "event_id": str(event_id)}
+
+
+@app.websocket("/ws/events/{event_id}")
+async def watch_party_socket(websocket: WebSocket, event_id: str):
+    try:
+        event_uuid = str(uuid.UUID(event_id))
+        payload = jwt.decode(
+            websocket.query_params.get("token", ""),
+            JWT_SECRET,
+            algorithms=["HS256"],
+        )
+        user_id = str(uuid.UUID(payload["sub"]))
+    except (jwt.InvalidTokenError, KeyError, ValueError):
+        await websocket.close(code=4401)
+        return
+
+    try:
+        with database_connection() as connection:
+            is_member = connection.cursor().execute(
+                """
+                SELECT 1 FROM dbo.events e
+                WHERE e.id = ? AND (
+                    e.host_user_id = ? OR EXISTS (
+                        SELECT 1 FROM dbo.event_participants p
+                        WHERE p.event_id = e.id AND p.user_id = ?
+                    )
+                )
+                """,
+                event_uuid, user_id, user_id,
+            ).fetchone()
+    except Exception:
+        await websocket.close(code=1011)
+        return
+
+    if not is_member:
+        await websocket.close(code=4403)
+        return
+
+    await watch_party_connections.connect(event_uuid, websocket)
+    try:
+        while True:
+            message = await websocket.receive_json()
+            if not isinstance(message, dict) or message.get("type") != "playback":
+                continue
+
+            current_time = message.get("current_time")
+            playback_rate = message.get("playback_rate")
+            is_playing = message.get("is_playing")
+            if (
+                isinstance(current_time, bool)
+                or not isinstance(current_time, (int, float))
+                or not math.isfinite(current_time)
+                or current_time < 0
+                or isinstance(playback_rate, bool)
+                or not isinstance(playback_rate, (int, float))
+                or not math.isfinite(playback_rate)
+                or not 0.5 <= playback_rate <= 2
+                or not isinstance(is_playing, bool)
+            ):
+                continue
+
+            await watch_party_connections.broadcast(
+                event_uuid,
+                {
+                    "type": "playback",
+                    "current_time": current_time,
+                    "is_playing": is_playing,
+                    "playback_rate": playback_rate,
+                },
+            )
+    finally:
+        watch_party_connections.disconnect(event_uuid, websocket)
 
 
 @app.post("/events", status_code=status.HTTP_201_CREATED)
@@ -685,4 +1014,50 @@ def list_notifications(user=Depends(get_current_user)):
             }
             for row in rows
         ]
+    }
+
+
+@app.post("/events/{event_id}/reactions", status_code=status.HTTP_201_CREATED)
+def save_event_reaction(
+    event_id: uuid.UUID,
+    payload: ReactionRequestPayload,
+    user=Depends(get_current_user),
+):
+    allowed_reactions = {"Laughing", "Cheering", "Surprise", "Crying"}
+    if payload.reaction not in allowed_reactions:
+        raise HTTPException(status_code=400, detail="Unsupported reaction")
+    if payload.playback_time_seconds < 0:
+        raise HTTPException(status_code=400, detail="Playback time cannot be negative")
+
+    reaction_id = uuid.uuid4()
+    with database_connection() as connection:
+        cursor = connection.cursor()
+        event = cursor.execute(
+            """
+            SELECT 1 FROM dbo.events e
+            WHERE e.id = ? AND (e.host_user_id = ? OR EXISTS (
+                SELECT 1 FROM dbo.event_participants p
+                WHERE p.event_id = e.id AND p.user_id = ?
+            ))
+            """,
+            str(event_id), user["id"], user["id"],
+        ).fetchone()
+        if not event:
+            raise HTTPException(status_code=404, detail="Watch event was not found")
+
+        cursor.execute(
+            """
+            INSERT INTO dbo.watch_party_reactions
+                (id, event_id, user_id, reaction, playback_time_seconds)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            str(reaction_id), str(event_id), user["id"], payload.reaction,
+            payload.playback_time_seconds,
+        )
+        connection.commit()
+
+    return {
+        "id": str(reaction_id),
+        "reaction": payload.reaction,
+        "playback_time_seconds": payload.playback_time_seconds,
     }
