@@ -1,11 +1,20 @@
 import { useEffect, useState } from "react";
-import { friends } from "./friends";
+import { getFriends } from "../api";
 import "./FriendPickerDialog.css";
 
 function FriendPickerDialog({ selectedIds, onCancel, onApply }) {
     const [draftIds, setDraftIds] = useState(selectedIds);
+    const [friends, setFriends] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
 
     useEffect(() => {
+        const token = localStorage.getItem("watch-party-token");
+        getFriends(token)
+            .then((data) => setFriends(data.friends || []))
+            .catch((requestError) => setError(requestError.message))
+            .finally(() => setLoading(false));
+
         function handleKeyDown(event) {
             if (event.key === "Escape") onCancel();
         }
@@ -33,7 +42,10 @@ function FriendPickerDialog({ selectedIds, onCancel, onApply }) {
                 </header>
 
                 <div className="friend-picker-list">
-                    {friends.map((friend) => (
+                    {loading && <div>Loading...</div>}
+                    {error && <div className="error">Error: {error}</div>}
+                    {!loading && !error && friends.length === 0 && <div className="empty">No friends found. Try adding some friends!</div>}
+                    {!loading && !error && friends.map((friend) => (
                         <label className="friend-picker-option" key={friend.id}>
                             <span>{friend.name}</span>
                             <input type="checkbox" checked={draftIds.includes(friend.id)} onChange={() => toggleFriend(friend.id)} />

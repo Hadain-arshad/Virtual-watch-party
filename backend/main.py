@@ -5,6 +5,7 @@ import os
 import secrets
 import time
 import uuid
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -33,7 +34,15 @@ FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 app = FastAPI(title="Virtual Watch Party API")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[FRONTEND_URL],
+    allow_origins=[
+        FRONTEND_URL,
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+        "http://[::1]:5173",
+        "http://[::1]:5174",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -195,18 +204,50 @@ def initialise_database():
         )
         connection.cursor().execute(
             """
+            IF OBJECT_ID('dbo.event_invitations', 'U') IS NULL
+            CREATE TABLE dbo.event_invitations (
+                id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+                event_id UNIQUEIDENTIFIER NOT NULL,
+                inviter_id UNIQUEIDENTIFIER NOT NULL,
+                invitee_id UNIQUEIDENTIFIER NOT NULL,
+                status NVARCHAR(20) NOT NULL DEFAULT 'pending',
+                created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+                responded_at DATETIME2 NULL,
+                CONSTRAINT CK_event_invitations_status CHECK (status IN ('pending', 'accepted', 'declined')),
+                CONSTRAINT UQ_event_invitations_event_invitee UNIQUE (event_id, invitee_id),
+                CONSTRAINT FK_event_invitations_events FOREIGN KEY (event_id) REFERENCES dbo.events(id),
+                CONSTRAINT FK_event_invitations_inviter FOREIGN KEY (inviter_id) REFERENCES dbo.users(id),
+                CONSTRAINT FK_event_invitations_invitee FOREIGN KEY (invitee_id) REFERENCES dbo.users(id)
+            )
+            """
+        )
+        connection.cursor().execute(
+            """
             IF OBJECT_ID('dbo.notifications', 'U') IS NULL
             CREATE TABLE dbo.notifications (
                 id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
                 recipient_id UNIQUEIDENTIFIER NOT NULL,
                 actor_id UNIQUEIDENTIFIER NOT NULL,
                 type NVARCHAR(40) NOT NULL,
-                friend_request_id UNIQUEIDENTIFIER NOT NULL,
+                friend_request_id UNIQUEIDENTIFIER NULL,
+                event_invitation_id UNIQUEIDENTIFIER NULL,
                 created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
                 CONSTRAINT FK_notifications_recipient FOREIGN KEY (recipient_id) REFERENCES dbo.users(id),
                 CONSTRAINT FK_notifications_actor FOREIGN KEY (actor_id) REFERENCES dbo.users(id),
                 CONSTRAINT FK_notifications_friend_request FOREIGN KEY (friend_request_id) REFERENCES dbo.friend_requests(id)
             )
+            """
+        )
+        connection.cursor().execute(
+            """
+            IF COL_LENGTH('dbo.notifications', 'friend_request_id') IS NOT NULL
+                ALTER TABLE dbo.notifications ALTER COLUMN friend_request_id UNIQUEIDENTIFIER NULL
+            """
+        )
+        connection.cursor().execute(
+            """
+            IF COL_LENGTH('dbo.notifications', 'event_invitation_id') IS NULL
+                ALTER TABLE dbo.notifications ADD event_invitation_id UNIQUEIDENTIFIER NULL
             """
         )
         connection.commit()
@@ -290,6 +331,14 @@ class LoginRequest(BaseModel):
 
 class FriendRequestPayload(BaseModel):
     recipient_id: uuid.UUID
+
+
+class InviteFriendsPayload(BaseModel):
+    friend_ids: list[uuid.UUID]
+
+
+class RespondInvitationPayload(BaseModel):
+    action: str
 
 
 class ReactionRequestPayload(BaseModel):
@@ -740,6 +789,7 @@ async def create_event(
     scheduled_at: datetime = Form(...),
     movie: UploadFile = File(...),
     description: str = Form(""),
+    invitee_ids: str = Form(""),
     capacity: int = Form(6, ge=2, le=50),
     poster: UploadFile | None = File(None),
     user=Depends(get_current_user),
@@ -784,6 +834,31 @@ async def create_event(
                 str(event_id), user["id"], title, description.strip(), scheduled_at,
                 capacity, poster_path, movie_path,
             )
+            if invitee_ids:
+                try:
+                    invitee_id_list = json.loads(invitee_ids)
+                except (json.JSONDecodeError, TypeError):
+                    invitee_id_list = []
+
+                cursor = connection.cursor()
+                for invitee_id in invitee_id_list:
+                    invitee_id = str(invitee_id)
+                    is_friend = cursor.execute(
+                        "SELECT 1 FROM dbo.friend_requests WHERE status = 'accepted' AND ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?))",
+                        user["id"], invitee_id, invitee_id, user["id"],
+                    ).fetchone()
+                    if not is_friend:
+                        continue
+
+                    invitation_id = uuid.uuid4()
+                    cursor.execute(
+                        "INSERT INTO dbo.event_invitations (id, event_id, inviter_id, invitee_id) VALUES (?, ?, ?, ?)",
+                        str(invitation_id), str(event_id), user["id"], invitee_id,
+                    )
+                    cursor.execute(
+                        "INSERT INTO dbo.notifications (id, recipient_id, actor_id, type, friend_request_id, event_invitation_id) VALUES (?, ?, ?, 'event_invite', NULL, ?)",
+                        str(uuid.uuid4()), invitee_id, user["id"], str(invitation_id),
+                    )
             connection.commit()
     except Exception:
         for filename in saved_files:
@@ -985,36 +1060,76 @@ def decline_friend_request(request_id: uuid.UUID, user=Depends(get_current_user)
 @app.get("/notifications")
 def list_notifications(user=Depends(get_current_user)):
     with database_connection() as connection:
-        rows = connection.cursor().execute(
+        cursor = connection.cursor()
+        friend_rows = cursor.execute(
             """
             SELECT n.id, n.type, n.created_at, actor.id, actor.full_name,
                    fr.id, fr.status
             FROM dbo.notifications n
             JOIN dbo.users actor ON actor.id = n.actor_id
-            JOIN dbo.friend_requests fr ON fr.id = n.friend_request_id
-            WHERE n.recipient_id = ?
+            LEFT JOIN dbo.friend_requests fr ON fr.id = n.friend_request_id
+            WHERE n.recipient_id = ? AND n.type IN ('friend_request', 'friend_request_accepted')
             ORDER BY n.created_at DESC
             """,
             user["id"],
         ).fetchall()
 
-    return {
-        "notifications": [
-            {
-                "id": str(row[0]),
-                "type": "Social",
-                "kind": row[1],
-                "created_at": row[2].replace(tzinfo=timezone.utc).isoformat(),
-                "actor_id": str(row[3]),
-                "name": row[4],
-                "initials": "".join(part[0] for part in row[4].split()[:2]).upper(),
-                "request_id": str(row[5]),
-                "request_status": row[6],
-                "message": "sent you a friend request" if row[1] == "friend_request" else "accepted your friend request",
-            }
-            for row in rows
-        ]
-    }
+        event_rows = cursor.execute(
+            """
+            SELECT n.id, n.created_at, actor.id, actor.full_name,
+                   ei.id, ei.status, e.id, e.title, e.scheduled_at, e.capacity,
+                   1 + (SELECT COUNT(*) FROM dbo.event_participants ep
+                        WHERE ep.event_id = e.id AND ep.user_id <> e.host_user_id),
+                   e.poster_path
+            FROM dbo.notifications n
+            JOIN dbo.users actor ON actor.id = n.actor_id
+            JOIN dbo.event_invitations ei ON ei.id = n.event_invitation_id
+            JOIN dbo.events e ON e.id = ei.event_id
+            WHERE n.recipient_id = ? AND n.type = 'event_invite'
+            ORDER BY n.created_at DESC
+            """,
+            user["id"],
+        ).fetchall()
+
+    notifications = []
+    for row in friend_rows:
+        notifications.append({
+            "id": str(row[0]),
+            "type": "Social",
+            "kind": row[1],
+            "created_at": row[2].replace(tzinfo=timezone.utc).isoformat(),
+            "actor_id": str(row[3]),
+            "name": row[4],
+            "initials": "".join(part[0] for part in row[4].split()[:2]).upper(),
+            "request_id": str(row[5]) if row[5] else None,
+            "request_status": row[6],
+            "message": "sent you a friend request" if row[1] == "friend_request" else "accepted your friend request",
+        })
+
+    for row in event_rows:
+        scheduled_at = row[8]
+        if scheduled_at.tzinfo is None:
+            scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
+        notifications.append({
+            "id": str(row[0]),
+            "type": "Event",
+            "kind": "event_invite",
+            "created_at": row[1].replace(tzinfo=timezone.utc).isoformat(),
+            "actor_id": str(row[2]),
+            "name": row[3],
+            "initials": "".join(part[0] for part in row[3].split()[:2]).upper(),
+            "invitation_id": str(row[4]),
+            "invitation_status": row[5],
+            "event_id": str(row[6]),
+            "movie": row[7],
+            "date": scheduled_at.astimezone().strftime("%a, %b %d, %I:%M %p"),
+            "participants": f"{row[10]}/{row[9]} Participants",
+            "poster": "",
+            "message": f"invited you to {row[7]} Watch Party",
+        })
+
+    notifications.sort(key=lambda item: item["created_at"], reverse=True)
+    return {"notifications": notifications}
 
 
 @app.post("/events/{event_id}/reactions", status_code=status.HTTP_201_CREATED)
@@ -1061,3 +1176,90 @@ def save_event_reaction(
         "reaction": payload.reaction,
         "playback_time_seconds": payload.playback_time_seconds,
     }
+
+
+@app.post("/events/{event_id}/invite")
+def invite_friends(event_id: uuid.UUID, payload: InviteFriendsPayload, user=Depends(get_current_user)):
+    with database_connection() as connection:
+        cursor = connection.cursor()
+        event = cursor.execute(
+            "SELECT capacity FROM dbo.events WHERE id = ? AND host_user_id = ?",
+            str(event_id), user["id"],
+        ).fetchone()
+        if not event:
+            raise HTTPException(status_code=404, detail="Watch event was not found")
+
+        invited = []
+        for friend_id in payload.friend_ids:
+            friend_id = str(friend_id)
+            is_friend = cursor.execute(
+                "SELECT 1 FROM dbo.friend_requests WHERE status = 'accepted' AND ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?))",
+                user["id"], friend_id, friend_id, user["id"],
+            ).fetchone()
+            if not is_friend:
+                continue
+
+            existing = cursor.execute(
+                "SELECT id, status FROM dbo.event_invitations WHERE event_id = ? AND invitee_id = ?",
+                str(event_id), friend_id,
+            ).fetchone()
+            if existing:
+                continue
+
+            invitation_id = uuid.uuid4()
+            cursor.execute(
+                "INSERT INTO dbo.event_invitations (id, event_id, inviter_id, invitee_id) VALUES (?, ?, ?, ?)",
+                str(invitation_id), str(event_id), user["id"], friend_id,
+            )
+            cursor.execute(
+                "INSERT INTO dbo.notifications (id, recipient_id, actor_id, type, friend_request_id, event_invitation_id) VALUES (?, ?, ?, 'event_invite', NULL, ?)",
+                str(uuid.uuid4()), friend_id, user["id"], str(invitation_id),
+            )
+            invited.append(friend_id)
+        connection.commit()
+
+    return {"invited": invited}
+
+
+@app.post("/events/invitations/{invitation_id}/respond")
+def respond_event_invitation(invitation_id: uuid.UUID, payload: RespondInvitationPayload, user=Depends(get_current_user)):
+    action = payload.action.strip().lower()
+    if action not in ("accept", "decline"):
+        raise HTTPException(status_code=400, detail="Invalid invitation action")
+
+    with database_connection() as connection:
+        cursor = connection.cursor()
+        invitation = cursor.execute(
+            "SELECT event_id, status FROM dbo.event_invitations WITH (UPDLOCK, HOLDLOCK) WHERE id = ? AND invitee_id = ?",
+            str(invitation_id), user["id"],
+        ).fetchone()
+        if not invitation:
+            raise HTTPException(status_code=404, detail="Invitation was not found")
+        if invitation[1] != "pending":
+            raise HTTPException(status_code=409, detail="This invitation has already been handled")
+
+        event_id = str(invitation[0])
+        if action == "accept":
+            event = cursor.execute(
+                "SELECT capacity FROM dbo.events WHERE id = ?",
+                event_id,
+            ).fetchone()
+            participant_count = cursor.execute(
+                "SELECT COUNT(*) FROM dbo.event_participants WHERE event_id = ?",
+                event_id,
+            ).fetchone()[0]
+            if event and participant_count + 1 >= event[0]:
+                raise HTTPException(status_code=409, detail="This event is full")
+
+            cursor.execute(
+                "IF NOT EXISTS (SELECT 1 FROM dbo.event_participants WHERE event_id = ? AND user_id = ?) INSERT INTO dbo.event_participants (event_id, user_id) VALUES (?, ?)",
+                event_id, user["id"], event_id, user["id"],
+            )
+
+        cursor.execute(
+            "UPDATE dbo.event_invitations SET status = ?, responded_at = SYSUTCDATETIME() WHERE id = ?",
+            action + "ed" if action == "accept" else "declined", str(invitation_id),
+        )
+        connection.commit()
+
+    return {"status": "accepted" if action == "accept" else "declined"}

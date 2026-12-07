@@ -1,48 +1,6 @@
 import { useEffect, useState } from "react";
-import { getNotifications, respondFriendRequest } from "../api";
+import { getNotifications, respondFriendRequest, respondEventInvitation } from "../api";
 import "./Notifications.css";
-
-const eventNotifications = [
-    {
-        id: 1,
-        type: "Event",
-        name: "Sarah Khan",
-        initials: "SK",
-        avatar: "sarah",
-        time: "2h ago",
-        message: "invited you to Inception Watch Party",
-        movie: "Inception",
-        date: "Today, 08:00 PM",
-        participants: "4 Participants",
-        poster: "poster-inception",
-    },
-    {
-        id: 2,
-        type: "Event",
-        name: "Ahmed Raza",
-        initials: "AR",
-        avatar: "ahmed",
-        time: "5h ago",
-        message: "invited you to The Batman Watch Party",
-        movie: "The Batman",
-        date: "Tomorrow, 07:00 PM",
-        participants: "4 Participants",
-        poster: "poster-batman",
-    },
-    {
-        id: 3,
-        type: "Event",
-        name: "Maya Ali",
-        initials: "MA",
-        avatar: "maya",
-        time: "1d ago",
-        message: "invited you to Interstellar Watch Party",
-        movie: "Interstellar",
-        date: "20 Apr, 09:30 PM",
-        participants: "3 Participants",
-        poster: "poster-interstellar",
-    },
-];
 
 function formatTime(createdAt) {
     const elapsedMinutes = Math.floor((Date.now() - new Date(createdAt).getTime()) / 60000);
@@ -68,7 +26,7 @@ function Notifications({ onBack, onFriends }) {
             .finally(() => setLoading(false));
     }, []);
 
-    const visibleNotifications = [...friendNotifications, ...eventNotifications].filter((notification) => (
+    const visibleNotifications = friendNotifications.filter((notification) => (
         activeFilter === "All" || notification.type === activeFilter
     ));
 
@@ -79,6 +37,16 @@ function Notifications({ onBack, onFriends }) {
                 const action = response === "Friend request accepted" ? "accept" : "decline";
                 const token = localStorage.getItem("watch-party-token");
                 await respondFriendRequest(notification.request_id, action, token);
+            } catch (requestError) {
+                setError(requestError.message);
+                return;
+            }
+        } else if (notification.type === "Event") {
+            setError("");
+            try {
+                const action = response === "Invitation accepted" ? "accept" : "decline";
+                const token = localStorage.getItem("watch-party-token");
+                await respondEventInvitation(notification.invitation_id, action, token);
             } catch (requestError) {
                 setError(requestError.message);
                 return;

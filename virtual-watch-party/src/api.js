@@ -1,4 +1,4 @@
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8001";
 
 async function request(path, options = {}) {
     const response = await fetch(`${API_URL}${path}`, options);
@@ -88,6 +88,22 @@ export function respondFriendRequest(requestId, action, token) {
     return request(`/friends/requests/${encodeURIComponent(requestId)}/${action}`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
+    });
+}
+
+export function inviteFriendsToEvent(eventId, friendIds, token) {
+    return request(`/events/${encodeURIComponent(eventId)}/invite`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ friend_ids: friendIds }),
+    });
+}
+
+export function respondEventInvitation(invitationId, action, token) {
+    return request(`/events/invitations/${encodeURIComponent(invitationId)}/respond`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action }),
     });
 }
 

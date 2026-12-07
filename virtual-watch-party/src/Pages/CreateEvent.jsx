@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import FriendPickerDialog from "../components/FriendPickerDialog";
-import { friends } from "../components/friends";
+import { getFriends } from "../api";
 import "./CreateEvent.css";
 
 function CreateEvent({ onBack, onCreate }) {
@@ -8,9 +8,15 @@ function CreateEvent({ onBack, onCreate }) {
     const [posterPreview, setPosterPreview] = useState("");
     const [movieFile, setMovieFile] = useState(null);
     const [selectedFriends, setSelectedFriends] = useState([]);
+    const [friendsList, setFriendsList] = useState([]);
     const [showFriends, setShowFriends] = useState(false);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState("");
+
+    useEffect(() => {
+        const token = localStorage.getItem("watch-party-token");
+        getFriends(token).then((data) => setFriendsList(data.friends || [])).catch(() => {});
+    }, []);
 
     function handlePosterChange(event) {
         const file = event.target.files?.[0];
@@ -36,6 +42,8 @@ function CreateEvent({ onBack, onCreate }) {
         eventData.append("description", String(formData.get("description") || "").trim());
         eventData.append("movie", formData.get("movie"));
         if (poster) eventData.append("poster", poster);
+        eventData.append("friends", JSON.stringify(selectedFriends));
+        eventData.append("invitee_ids", JSON.stringify(selectedFriends));
 
         setSaving(true);
         setError("");
@@ -116,7 +124,7 @@ function CreateEvent({ onBack, onCreate }) {
                             </button>
                         </div>
                         {selectedFriends.length > 0 && (
-                            <p className="selected-friends-summary">Invited: {friends.filter((friend) => selectedFriends.includes(friend.id)).map((friend) => friend.name).join(", ")}</p>
+                            <p className="selected-friends-summary">Invited: {friendsList.filter((friend) => selectedFriends.includes(friend.id)).map((friend) => friend.name).join(", ")}</p>
                         )}
                     </div>
 

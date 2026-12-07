@@ -66,3 +66,5 @@ npm run build
 cd ..
 backend\.venv\Scripts\python.exe -m py_compile backend\main.py
 ```
+cd C:\Users\LINE\Desktop\University\FYP-1\backend
+.\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8001

@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import FriendPickerDialog from "../components/FriendPickerDialog";
-import { friends } from "../components/friends";
+import { getFriends, inviteFriendsToEvent } from "../api";
 import "./EventDetails.css";
 
 function EventDetails({ event, onBack, onJoinEvent, onWatchMovie }) {
@@ -8,9 +8,15 @@ function EventDetails({ event, onBack, onJoinEvent, onWatchMovie }) {
     const [isJoining, setIsJoining] = useState(false);
     const [shareMessage, setShareMessage] = useState("");
     const [selectedFriends, setSelectedFriends] = useState([]);
+    const [friendsList, setFriendsList] = useState([]);
     const [showFriends, setShowFriends] = useState(false);
     const posterClass = event.posterClass || event.poster_class || "";
     const participantCount = Number.parseInt(event.participants || "", 10) || 0;
+
+    useEffect(() => {
+        const token = localStorage.getItem("watch-party-token");
+        getFriends(token).then((data) => setFriendsList(data.friends || [])).catch(() => {});
+    }, []);
 
     async function handleJoinEvent() {
         setIsJoining(true);
@@ -44,6 +50,19 @@ function EventDetails({ event, onBack, onJoinEvent, onWatchMovie }) {
             if (error.name !== "AbortError") {
                 setShareMessage("Could not share this event.");
             }
+        }
+    }
+
+    async function applyInvitations(friendIds) {
+        const token = localStorage.getItem("watch-party-token");
+        try {
+            await inviteFriendsToEvent(event.id, friendIds, token);
+            setSelectedFriends(friendIds);
+            setJoinMessage("Invitation sent to selected friends.");
+        } catch (error) {
+            setJoinMessage(error.message || "Could not send invitations.");
+        } finally {
+            setShowFriends(false);
         }
     }
 
@@ -99,7 +118,7 @@ function EventDetails({ event, onBack, onJoinEvent, onWatchMovie }) {
                         </summary>
                         {selectedFriends.length > 0 && (
                             <p className="selected-participants-names">
-                                {friends.filter((friend) => selectedFriends.includes(friend.id)).map((friend) => friend.name).join(", ")}
+                                {friendsList.filter((friend) => selectedFriends.includes(friend.id)).map((friend) => friend.name).join(", ")}
                             </p>
                         )}
                         <button className="invite-participants-button" type="button" onClick={() => setShowFriends(true)} aria-haspopup="dialog">
@@ -125,10 +144,8 @@ function EventDetails({ event, onBack, onJoinEvent, onWatchMovie }) {
                     <FriendPickerDialog
                         selectedIds={selectedFriends}
                         onCancel={() => setShowFriends(false)}
-                        onApply={(friendIds) => {
-                            setSelectedFriends(friendIds);
-                            setShowFriends(false);
-                        }}
+                        onApply={applyInvitations}
+                        friendsList={friendsList}
                     />
                 )}
             </section>
